@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn, Tensor
 
-from sam2.modeling.position_encoding import apply_rotary_enc, compute_axial_cis
+from sam2.modeling.position_encoding import apply_rotary_enc_ri, compute_axial_cis
 from sam2.modeling.sam2_utils import MLP
 
 
@@ -263,13 +263,12 @@ class RoPEAttention(Attention):
     ):
         super().__init__(*args, **kwargs)
 
-        self.compute_cis = partial(
+        self.compute_cos_sin = partial(
             compute_axial_cis, dim=self.internal_dim // self.num_heads, theta=rope_theta
         )
-        freqs_cis = self.compute_cis(end_x=feat_sizes[0], end_y=feat_sizes[1])
-        self.freqs_cis = (
-            freqs_cis.to("cuda") if torch.cuda.is_available() else freqs_cis
-        )
+        freqs_cos, freqs_sin = self.compute_cos_sin(end_x=feat_sizes[0], end_y=feat_sizes[1])
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
         self.rope_k_repeat = rope_k_repeat
 
     def forward(
@@ -287,17 +286,22 @@ class RoPEAttention(Attention):
 
         # Apply rotary position encoding
         w = h = math.sqrt(q.shape[-2])
-        self.freqs_cis = self.freqs_cis.to(q.device)
-        if self.freqs_cis.shape[0] != q.shape[-2]:
-            self.freqs_cis = self.compute_cis(end_x=w, end_y=h).to(q.device)
+        #self.freqs_cis = self.freqs_cis.to(q.device)
+        #if self.freqs_cis.shape[0] != q.shape[-2]:
+        #    self.freqs_cis = self.compute_cis(end_x=w, end_y=h).to(q.device)
+        if self.freqs_cos[0].shape[0] != q.shape[-2]:
+            self.freqs_cos, self.freqs_sin = self.compute_cos_sin(end_x=w, end_y=h)
+        self.freqs_cos = self.freqs_cos.to(q.device)
+        self.freqs_sin = self.freqs_sin.to(q.device)
         if q.shape[-2] != k.shape[-2]:
             assert self.rope_k_repeat
 
         num_k_rope = k.size(-2) - num_k_exclude_rope
-        q, k[:, :, :num_k_rope] = apply_rotary_enc(
+        q, k[:, :, :num_k_rope] = apply_rotary_enc_ri(
             q,
             k[:, :, :num_k_rope],
-            freqs_cis=self.freqs_cis,
+            freqs_cos=self.freqs_cos,
+            freqs_sin=self.freqs_sin,
             repeat_freqs_k=self.rope_k_repeat,
         )
 

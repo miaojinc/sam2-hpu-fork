@@ -196,9 +196,10 @@ def compute_axial_cis(dim: int, end_x: int, end_y: int, theta: float = 10000.0):
     t_x, t_y = init_t_xy(end_x, end_y)
     freqs_x = torch.outer(t_x, freqs_x)
     freqs_y = torch.outer(t_y, freqs_y)
-    freqs_cis_x = torch.polar(torch.ones_like(freqs_x), freqs_x)
-    freqs_cis_y = torch.polar(torch.ones_like(freqs_y), freqs_y)
-    return torch.cat([freqs_cis_x, freqs_cis_y], dim=-1)
+    freqs = torch.cat([freqs_x, freqs_y], dim=-1)
+    freqs_cos = torch.cos(freqs)
+    freqs_sin = torch.sin(freqs)
+    return freqs_cos, freqs_sin
 
 
 def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor):
@@ -236,4 +237,44 @@ def apply_rotary_enc(
             # (freqs_cis has 4 dims and we repeat on dim 2) so we use expand + flatten
             freqs_cis = freqs_cis.unsqueeze(2).expand(-1, -1, r, -1, -1).flatten(2, 3)
     xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
+    return xq_out.type_as(xq).to(xq.device), xk_out.type_as(xk).to(xk.device)
+
+def reshape_for_broadcast_ri(freqs_cos: torch.Tensor, freqs_sin: torch.Tensor, x: torch.Tensor):
+    ndim = x.ndim
+    assert freqs_cos.shape == (x.shape[-3], x.shape[-2]), \
+        f"freqs_cos shape {freqs_cos.shape} != {(x.shape[-3], x.shape[-2])}"
+    assert freqs_sin.shape == freqs_cos.shape, "cos/sin shape is diff"
+    shape = [1] * (ndim - 2) + [x.shape[-3], x.shape[-2]]
+    cos = freqs_cos.view(*shape)
+    sin = freqs_sin.view(*shape)
+    return cos, sin
+
+def apply_rotary_enc_ri(
+    xq: torch.Tensor,
+    xk: torch.Tensor,
+    freqs_cos: torch.Tensor,
+    freqs_sin: torch.Tensor,
+    repeat_freqs_k: bool = False,
+):
+    xq_pairs = xq.float().reshape(*xq.shape[:-1], -1, 2)
+    cos, sin = reshape_for_broadcast_ri(freqs_cos.to(xq_pairs.dtype),
+            freqs_sin.to(xq_pairs.dtype),
+            xq_pairs)
+    q_even = xq_pairs[..., 0]
+    q_odd  = xq_pairs[..., 1]
+    q_out_even = q_even * cos - q_odd * sin
+    q_out_odd  = q_even * sin + q_odd * cos
+    xq_out = torch.stack((q_out_even, q_out_odd), dim=-1).reshape(*xq.shape)
+    if xk.shape[-2] == 0:
+        return xq_out.type_as(xq).to(xq.device), xk
+    xk_pairs = xk.float().reshape(*xk.shape[:-1], -1, 2)
+    if repeat_freqs_k:
+        r = xk_pairs.shape[-3] // xq_pairs.shape[-3]
+        cos = cos.repeat(*([1] * (cos.ndim - 2)), r, 1)
+        sin = sin.repeat(*([1] * (sin.ndim - 2)), r, 1)
+    k_even = xk_pairs[..., 0]
+    k_odd  = xk_pairs[..., 1]
+    k_out_even = k_even * cos - k_odd * sin
+    k_out_odd  = k_even * sin + k_odd * cos
+    xk_out = torch.stack((k_out_even, k_out_odd), dim=-1).reshape(*xk.shape)
     return xq_out.type_as(xq).to(xq.device), xk_out.type_as(xk).to(xk.device)
